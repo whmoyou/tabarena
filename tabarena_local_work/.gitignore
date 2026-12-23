@@ -1,0 +1,5 @@
+outputs/
+outputs_v01/
+logs/
+__pycache__/
+*.pyc
