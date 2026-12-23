@@ -9,12 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tabarena.contexts.tabarena_v0pt2.run_config import VALIDATION
-
 if TYPE_CHECKING:
     import pandas as pd
 
-    from tabarena.contexts.tabarena_v0pt2.ledger.model import Entrant, Ledger
+    from tabarena.contexts.tabarena_v0pt2.ledger.model import Decision, Entrant, Ledger
     from tabarena.contexts.tabarena_v0pt2.run_config import RunConfig
     from tabarena.method.history import Version
     from tabarena.store import ResultStore
@@ -40,7 +38,19 @@ ENTRANT_COLUMNS = (
     "note",
 )
 """The columns of :func:`entrant_status`."""
-RUN_COLUMNS = ("run", "kind", "subset", "configs", "entrant", "results", "planned", "missing", "open", "excluded")
+RUN_COLUMNS = (
+    "run",
+    "kind",
+    "subset",
+    "configs",
+    "entrant",
+    "results",
+    "planned",
+    "missing",
+    "open",
+    "excluded",
+    "answer",
+)
 """The columns of :func:`run_status`."""
 
 
@@ -73,12 +83,29 @@ def history_faults(ledger: Ledger) -> list[str]:
     return faults
 
 
+def _validation_name(chosen: Any) -> str:
+    folds, fraction = getattr(chosen, "folds", None), getattr(chosen, "fraction", None)
+    if folds is not None:
+        return f"{folds} folds"
+    return type(chosen).__name__ if fraction is None else f"{type(chosen).__name__} {fraction:g}"
+
+
 def _validation(entrant: Entrant, config: type[RunConfig]) -> str:
-    chosen = config.validation if entrant.validation is VALIDATION else entrant.validation
-    if chosen is None:
+    chosen = config.resolve(entrant.as_method())
+    if chosen.validation is not None:
+        return _validation_name(chosen.validation)
+    if chosen.decision_validation is None:
         return "none, one fit"
-    folds = getattr(chosen, "folds", None)
-    return type(chosen).__name__ if folds is None else f"{folds} folds"
+    return f"none, one fit; {_validation_name(chosen.decision_validation)} on threshold tasks"
+
+
+def _post_hoc(entrant: Entrant, config: type[RunConfig]) -> str:
+    """The calibration and the decision rule of an entrant's results: those fitted in its run, then those applied
+    when its results are read.
+    """
+    fitted = [f"{type(element).__name__} in the run" for element in entrant.pipeline.values() if element is not None]
+    read = [f"{type(element).__name__} on read" for element in config.post_hoc_of(entrant.method, entrant.id).values()]
+    return ", ".join(fitted + read) or "none"
 
 
 def _limits(settings: dict[str, Any]) -> str:
@@ -117,10 +144,23 @@ def _entrant_row(ledger: Ledger, config: type[RunConfig], entrant: Entrant, conf
         frozen.get("kind", ""),
         RunSettings.track(entrant.method).upper(),
         _validation(entrant, config),
+        _post_hoc(entrant, config),
         f"{configs} of {frozen.get('configs', {}).get('count', '?')}",
         len(settings.get("fallbacks", [])),
         _limits(settings),
     ]
+
+
+def _action(action: str, decision: Decision) -> str:
+    if action == "configs":
+        return f"configs = {decision.configs}"
+    if action == "post-hoc":
+        stated = ", ".join(
+            f"{place} = {'none' if element is None else type(element).__name__}"
+            for place, element in decision.post_hoc.items()
+        )
+        return f"post-hoc {stated}"
+    return action
 
 
 def roster_page(config: type[RunConfig]) -> str:
@@ -130,7 +170,18 @@ def roster_page(config: type[RunConfig]) -> str:
 
     ledger = config.ledger
     standing = ledger.standing()
-    columns = ["Line", "Entrant", "Version", "Kind", "Machine", "Validation", "Configs", "Fallback steps", "Limits"]
+    columns = [
+        "Line",
+        "Entrant",
+        "Version",
+        "Kind",
+        "Machine",
+        "Validation",
+        "Post-hoc",
+        "Configs",
+        "Fallback steps",
+        "Limits",
+    ]
     lines = [
         "# The roster of TabArena-v0.2",
         "",
@@ -143,8 +194,12 @@ def roster_page(config: type[RunConfig]) -> str:
         "",
         "## On the leaderboard",
         "",
-        "Version is the method's version and the day it was frozen. Configs are those on the leaderboard, of those",
-        "the version froze. Fallback steps are the steps an item takes after it ran out of memory or time.",
+        "Version is the method's version and the day it was frozen. A model without validation gets the one after",
+        "the semicolon on threshold tasks (binary, metric on labels), so that a decision rule has rows to be fitted on.",
+        "Post-hoc is the calibration and the decision rule of its results: fitted in the run, or fitted on the",
+        "stored validation predictions when the results are read, each kept where it lowers the validation error.",
+        "Configs are those on the leaderboard, of those the version froze. Fallback steps are the steps an item",
+        "takes after it ran out of memory or time.",
         "",
     ]
     rows = [
@@ -187,19 +242,27 @@ def roster_page(config: type[RunConfig]) -> str:
         "## Runs",
         "",
     ]
+    lines += [
+        "A run asks a question of its entrants. Its answer is what the maintainers read from its results and what",
+        "follows from it; a run without one is open.",
+        "",
+    ]
     rows = [
         [
             run.name,
             run.kind,
-            run.subset,
+            run.subset if run.scope is None else f"{run.subset}, {run.scope} scope",
             run.configs,
             _named(run.entrants, standing.core_roster),
             ledger.study_of(run.entrants[0]) or "the methods' own keys",
             run.question,
+            "open" if run.answer is None else f"{run.answer.text} ({run.answer.date}, {run.answer.decided_by})",
+            "; ".join(f"{decision.date} {', '.join(decision.actions)}" for decision in ledger.decisions_of(run.name)),
         ]
         for run in ledger.runs
     ]
-    lines += _table(["Run", "Kind", "Subset", "Configs", "Entrants", "Results under", "Question"], rows)
+    header = ["Run", "Kind", "Subset", "Configs", "Entrants", "Results under", "Question", "Answer", "Decisions"]
+    lines += _table(header, rows)
 
     lines += ["## Scopes", "", "The parts of the datasets an entrant can differ from its parent on.", ""]
     lines += _table(["Scope", "Tasks"], [[scope.name, scope.about] for scope in ledger.scopes])
@@ -208,11 +271,9 @@ def roster_page(config: type[RunConfig]) -> str:
     rows = [
         [
             decision.date,
-            ", ".join(
-                action if action != "configs" else f"configs = {decision.configs}" for action in decision.actions
-            ),
+            ", ".join(_action(action, decision) for action in decision.actions),
             _named(decision.entrants, standing.core_roster),
-            decision.evidence,
+            ledger.evidence_of(decision),
             decision.run or "",
             decision.decided_by,
         ]
@@ -306,6 +367,39 @@ def version_notes(config: type[RunConfig], store: ResultStore) -> list[str]:
     return [note for entrant in config.ledger.entrants for note in reader.version_notes(entrant.id)]
 
 
+def entrant_pipeline(entrant: Entrant) -> dict[str, Any]:
+    """The pipeline elements an entrant replaces, as an item stores them: what its certificate is made with."""
+    from tabarena.run.plan import stored_study
+
+    return stored_study(entrant.pipeline) or {}
+
+
+def certificate_notes(ledger: Ledger, folder: str | Path | None = None) -> list[str]:
+    """Every entrant whose pipeline replaces feature steps and that has no certificate made with its pipeline in
+    which ``respects_groups`` passes and that holds for the installed code, one sentence each.
+
+    Feature steps decide what a model reads of a row and of its group (``GroupKey`` hands it the group), so the
+    method's own certificate does not cover them. ``ledger certify <entrant>`` makes the certificate.
+    """
+    from tabarena.certify import read_certificates
+
+    notes = []
+    for entrant in ledger.entrants:
+        if "features" not in entrant.pipeline:
+            continue
+        held = [
+            certificate
+            for certificate in read_certificates(entrant.method, folder, pipeline=entrant_pipeline(entrant))
+            if certificate.gates("fast").get("respects_groups") == "pass" and not certificate.stale()
+        ]
+        if not held:
+            notes.append(
+                f"{entrant.id} replaces feature steps and has no certificate made with its pipeline in which "
+                f"respects_groups passes: ledger certify {entrant.id} --only respects_groups."
+            )
+    return notes
+
+
 def run_status(config: type[RunConfig], store: ResultStore, runs: list[str] | None = None) -> pd.DataFrame:
     """Every run of a config's ledger against its own plan, from a result store.
 
@@ -316,7 +410,9 @@ def run_status(config: type[RunConfig], store: ResultStore, runs: list[str] | No
 
     Returns:
         :data:`RUN_COLUMNS`, one row per entrant of a run. A run of entrants with a scope is held against the
-        datasets of the scope and its probes, and one whose results are stored under its name is read from there.
+        datasets of the scope, and one whose results are stored under its name is read from there. ``answer``
+        is the run's answer, ``to answer`` for a run without one whose entrants are all complete, and ``open``
+        for one still running.
     """
     import pandas as pd
 
@@ -334,17 +430,29 @@ def run_status(config: type[RunConfig], store: ResultStore, runs: list[str] | No
         subset = context.subset(run.subset)
         if settings.datasets is not None or settings.on is not None:
             subset = within(subset, settings.dataset_names(context))
+        held = {found: _held(context, side, ledger.entrant(found).method, subset) for found in run.entrants}
+        if run.answer is not None:
+            answer = run.answer.text
+        elif all(state["results"] == "complete" for state in held.values()):
+            answer = "to answer"
+        else:
+            answer = "open"
         for found in run.entrants:
-            held = _held(context, side, ledger.entrant(found).method, subset)
             rows.append(
                 {"run": run.name, "kind": run.kind, "subset": run.subset, "configs": run.configs, "entrant": found}
-                | held
+                | held[found]
+                | {"answer": answer}
             )
     return pd.DataFrame(rows, columns=list(RUN_COLUMNS))
 
 
-def plan_command(config: type[RunConfig], run: str, store: str = "<run store>") -> str:
+def plan_command(config: type[RunConfig], run: str, store: str = "<run store>", results: str = "<result store>") -> str:
     """The ``tabflow plan`` command that writes the work items of a run of the ledger into a run store.
+
+    ``results`` is the store of the methods' earlier results, from which each dataset starts at the fallback step
+    its earlier run needed.
+
+    A run with a scope names the datasets of its subset the scope holds, which reads the release.
 
     Raises:
         ValueError: The run departs from the protocol of the arena, which one ``tabflow plan`` does not state:
@@ -357,8 +465,14 @@ def plan_command(config: type[RunConfig], run: str, store: str = "<run store>") 
             f"plan it with {config.__name__}.settings(run={run!r}).plan()."
         )
     counts = set(settings.configs().values())
-    parts = [f"tabflow plan --store {store} --release {settings.release} --arena tabarena-v0.2"]
+    parts = [f"tabflow plan --store {store} --release {settings.release} --arena tabarena-v0.2 --results {results}"]
     parts.append(f"--subset {settings.subset} --configs {counts.pop()}")
     parts += [f"--method {method}" for method in settings.roster]
-    parts += [f"--dataset {dataset}" for dataset in settings.datasets or ()]
+    if settings.on is None:
+        datasets = settings.datasets or ()
+    else:  # a run with a scope names the datasets the scope holds
+        from tabarena.contexts.tabarena_v0pt2.context import TabArenaV0pt2Context
+
+        datasets = settings.dataset_names(TabArenaV0pt2Context(settings.release))
+    parts += [f"--dataset {dataset}" for dataset in datasets]
     return " ".join(parts)

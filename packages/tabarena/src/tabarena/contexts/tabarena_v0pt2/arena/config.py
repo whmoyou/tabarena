@@ -45,10 +45,12 @@ from tabarena.pipeline import (
     DefaultValidation,
     FeatureSteps,
     GroupContext,
+    Holdout,
     PassOrResample,
     SmilesDescriptors,
     SpectrumBasic,
     TfidfText,
+    Threshold,
     Types,
 )
 from tabarena.run.seeds import Seeds
@@ -99,8 +101,18 @@ class TabArenaV0pt2Alpha(RunConfig):
     )
     weighting = PassOrResample()  # weights to a model that uses them, rows redrawn by weight for the others
     final = Auto()  # the fold models predict test; a refit on all rows where the method states one
-    calibration = None  # the default pipeline's is Temperature(); per method later
-    decision = None  # the default pipeline's is Threshold(); per method later
+    # Calibration and the decision rule are applied when results are read, not in the run: a run fits neither, and
+    # its stored validation predictions are post-processed once, when the method's results are packed (or at the
+    # first read), as a run would: fitted on the inner folds and kept where they lower the validation error.
+    # A threshold for every model, a temperature for the lines a decision of the ledger gives one (RandomForest,
+    # ExtraTrees, Linear, RealMLP); a system does its own post-processing and gets none (`post_hoc_of`).
+    calibration = None
+    decision = None
+    post_hoc = {"calibration": None, "decision": Threshold()}
+    # A model without validation (the foundation models, KNN) holds out a fifth of its rows on the tasks where a
+    # decision threshold can change the error (binary tasks whose metric takes labels), then fits again on all rows,
+    # so the threshold has validated rows; on every other task it keeps its one fit on all sampled rows.
+    decision_validation = Holdout(fraction=0.2)
 
     # BeyondArena's limits, whatever the size of the task
     fit_limit = hours(4)
@@ -114,9 +126,7 @@ class TabArenaV0pt2Alpha(RunConfig):
     gpu_machine = RTX_PRO_6000
     on_demand_above_s = None  # every item on spot
     worker_hours = 24.0
-    # Spot USD per hour behind the cost axis (SkyPilot's GCP catalog of 2026-12-17, mean over zones):
-    # t2d-standard-16 0.361, t2d-standard-32 0.723, g4-standard-48 with its RTX PRO 6000 1.614.
-    prices = PRICES
+    prices = PRICES  # fixed spot prices of 2026-12-21 (arena/prices.py)
 
     reference = ("XGBoost (default)",)
     anchor_elo = 1000

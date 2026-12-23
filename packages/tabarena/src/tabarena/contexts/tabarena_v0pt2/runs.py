@@ -60,7 +60,6 @@ class RunSettings:
         datasets: The datasets of the subset the run is on; all of them when ``None``.
         on: Whether the run is on a task of those, as the scope of a ledger run's entrants decides; every task
             when ``None``.
-        probes: Datasets the run is on next to those ``on`` holds.
         apart: Store the results under the run's name even when the run changes nothing. A ledger run of entrants
             that do not hold their method's own keys is stored this way.
         policy: The budget policy. Another one than the leaderboard's makes the run a study named after the run.
@@ -85,7 +84,6 @@ class RunSettings:
     subset: str = "full"
     datasets: tuple[str, ...] | None = None
     on: Callable[[TaskSpec], bool] | None = None
-    probes: tuple[str, ...] = ()
     apart: bool = False
     policy: BudgetPolicy = POLICY
     pipeline: Mapping[str, Any] = field(default_factory=dict)
@@ -129,7 +127,20 @@ class RunSettings:
         for method in self.roster:
             arena = leaderboard.method_pipeline(method)
             departs = departs or {**arena, **self.overrides(method)} != arena
+            if self.roster[method].validation is None:
+                departs = departs or self.decision_validation(method) != leaderboard.method_decision_validation(method)
         return self.name if departs else ""
+
+    def decision_validation(self, method: str) -> Any:
+        """The validation ``method`` runs with on a task where a decision threshold can change the error, when it
+        runs without one elsewhere: its own, or the leaderboard's for a method that states the config's.
+        """
+        from tabarena.contexts.tabarena_v0pt2.run_config import DECISION_VALIDATION
+
+        own = self.roster[method].decision_validation
+        if own is DECISION_VALIDATION:
+            return TabArenaV0pt2Context.config.method_decision_validation(method)
+        return own
 
     def configs(self) -> dict[str, int]:
         """The configs of every method of the roster."""
@@ -167,6 +178,7 @@ class RunSettings:
             options.setdefault("datasets", self.dataset_names(context))
         common = {"subset": self.subset, "seed_replicates": self.seed_replicates}
         common |= {"on_demand_above_s": self.on_demand_above_s}
+        common |= {"decision_validation": {method: self.decision_validation(method) for method in self.roster}}
         if not self.study:
             return context.plan(list(self.roster), configs=self.configs(), **common, **options)
         groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
@@ -193,12 +205,12 @@ class RunSettings:
             lock_hash=first.lock_hash,
             code_sha=first.code_sha,
             uncertified={method: why for batch in batches for method, why in batch.uncertified.items()},
+            fallbacks={method: by for batch in batches for method, by in batch.fallbacks.items()},
         )
 
     def dataset_names(self, context: TabArenaV0pt2Context) -> list[str]:
-        """The datasets the run is on: those of its subset that it names and that ``on`` holds, then its probes."""
-        inside = [spec.name for spec in context.tasks(self.subset, self.datasets) if self.on is None or self.on(spec)]
-        return [*inside, *(probe for probe in self.probes if probe not in inside)]
+        """The datasets the run is on: those of its subset that it names and that ``on`` holds."""
+        return [spec.name for spec in context.tasks(self.subset, self.datasets) if self.on is None or self.on(spec)]
 
     @staticmethod
     def track(method: str) -> Track:

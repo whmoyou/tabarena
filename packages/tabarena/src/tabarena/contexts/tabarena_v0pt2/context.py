@@ -185,6 +185,7 @@ class TabArenaV0pt2Context:
         workers: int = 1,
         seed_replicate: int = 0,
         ks: Sequence[int] | None = None,
+        post: Mapping[str, Any] | None = None,
     ) -> pd.DataFrame:
         """The leaderboard entries of a method from its stored records, one row per entry and outer split.
 
@@ -213,6 +214,9 @@ class TabArenaV0pt2Context:
                 (:func:`tabarena.contexts.tabarena_v0pt2.tuning.trajectory_ks`). No entry is under the time
                 budget. Every count mixes its own ensemble, so the time to compute the entries grows with
                 the number of counts.
+            post: The calibration and the decision rule applied to the stored predictions where a record's
+                pipeline has none, by place (:class:`~tabarena.store.RecordSource`); the config's for the method
+                when ``None`` (:meth:`RunConfig.post_hoc_of`), and ``{}`` reads the records as they are stored.
 
         Returns:
             The columns of :data:`tabarena.contexts.tabarena_v0pt2.tuning.COLUMNS`. Datasets without a record
@@ -226,12 +230,15 @@ class TabArenaV0pt2Context:
         from tabarena.store import RecordSource
 
         planned, specs, entry = self.configs_of(method), self.specs(), method_entry(method)
+        post = self.config.post_hoc_of(method) if post is None else post
         counts = [planned] if ks is None else trajectory_ks(planned, ks) or [planned]
         how = {"kind": entry.leaderboard_kind, "default": entry.default_pipeline}
         ran = set(store.records(method, upload=upload, governs=True, seed_replicate=seed_replicate).dataset)
 
         def of(spec: TaskSpec) -> list[pd.DataFrame]:
-            source = RecordSource(store, method, upload=upload, specs=specs, release=self.release, dataset=spec.name)
+            source = RecordSource(
+                store, method, upload=upload, specs=specs, release=self.release, post=post, dataset=spec.name
+            )
             tuner = Tuner(source, specs, planned=planned, seed_replicate=seed_replicate, **how)
             found = [tuner.entries(k=k) for k in counts]
             found = [found[0], *(frame[frame.variant != "default"] for frame in found[1:])]
@@ -616,6 +623,10 @@ class TabArenaV0pt2Context:
         test_sample: SampledTest | None = None,
         on_demand_above_s: float | None = None,
         uncertified: str | None = None,
+        decision_validation: Mapping[str, Any] | None = None,
+        results: ResultStore | None = None,
+        start_steps: Mapping[str, Mapping[str, int]] | None = None,
+        start_reason: str | None = None,
     ) -> WorkBatch:
         """The work items of ``methods`` on a subset of the release.
 
@@ -638,10 +649,20 @@ class TabArenaV0pt2Context:
             on_demand_above_s: Items with a longer fit budget are planned on machines that are not preempted.
             uncertified: The reason to plan methods that have no certificate that holds. The batch records the
                 reason per method, and the records of such a method state no certificate.
+            decision_validation: Per method, the validation its items get on a task where a decision threshold
+                can change the error when it runs without one elsewhere; the config's for a method it does not
+                name (:meth:`RunConfig.method_decision_validation`).
+            results: The store of the methods' earlier results. A dataset where an earlier run of a method passed
+                at a fallback step starts at that step (:func:`tabarena.run.fallback_carry.carried_steps`); every
+                dataset starts at 0 when ``None``. The batch states each carried step and its evidence.
+            start_steps: Per method and dataset, a start step a person picked: lower than the carried one when the
+                method is now faster, or for a step the method's steps no longer hold. Needs ``start_reason``.
+            start_reason: Why a person picked ``start_steps``; the batch keeps it with each such step.
 
         Raises:
             CertificateError: A method has no certificate that holds, and no reason was given.
-            ValueError: The plan is a study and has no name.
+            UnmappedFallbackError: An earlier run needed a step the method no longer holds, and no start was picked.
+            ValueError: The plan is a study and has no name, or ``start_steps`` come without a reason.
         """
         from tabarena.certify import why_no_certificate
         from tabarena.run import plan
@@ -668,6 +689,7 @@ class TabArenaV0pt2Context:
                 f"{len(without)} of {len(methods)} methods cannot be planned:\n{lines}\n"
                 "Run `python -P -m tabarena.certify <method>`, or pass uncertified=<reason> to plan them anyway."
             )
+        steps, why = self._start_steps(methods, names, results, start_steps, start_reason)
         asked = configs if isinstance(configs, Mapping) else dict.fromkeys(methods, configs)
         counts = {method: self.configs_of(method, asked.get(method)) for method in methods}
         return plan(
@@ -680,10 +702,67 @@ class TabArenaV0pt2Context:
             seed_replicates=seed_replicates,
             study=study,
             pipelines={method: self.config.method_pipeline(method) for method in methods},
+            decision_validation={
+                method: (decision_validation or {}).get(method, self.config.method_decision_validation(method))
+                for method in methods
+            },
             study_name=study_name,
             test_sample=test_sample,
             on_demand_above_s=on_demand_above_s,
             store=self.store,
             certificates=keys,
             uncertified={method: f"{uncertified} ({why})" for method, why in without.items()},
+            start_steps=steps,
+            fallbacks=why,
         )
+
+    @staticmethod
+    def _start_steps(
+        methods: Sequence[str],
+        datasets: Sequence[str],
+        results: ResultStore | None,
+        picked: Mapping[str, Mapping[str, int]] | None,
+        reason: str | None,
+    ) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, dict]]]:
+        """Per method and dataset, the fallback step its items start at and why: carried from ``results``, or
+        picked by a person.
+        """
+        from tabarena.method import method_entry
+        from tabarena.run.fallback_carry import carried_steps
+
+        if picked and not (reason or "").strip():
+            raise ValueError(
+                "start_steps are a person's call (the method is now faster, or its steps changed): give the "
+                "reason with start_reason, which the batch keeps with each step."
+            )
+        steps: dict[str, dict[str, int]] = {}
+        why: dict[str, dict[str, dict]] = {}
+        wanted = set(datasets)
+        for method in methods:
+            if method_entry(method).kind == "system":
+                continue
+            own = dict((picked or {}).get(method, {}))
+            carried = {}
+            if results is not None:
+                try:
+                    records = results.records(method)
+                except KeyError:  # no earlier results of the method
+                    records = None
+                if records is not None:
+                    records = records[records["dataset"].isin(wanted)]
+                    carried = carried_steps(records, method, decided=own)
+            for dataset, step in carried.items():
+                if dataset not in own:
+                    steps.setdefault(method, {})[dataset] = step.step
+                    why.setdefault(method, {})[dataset] = step.to_dict()
+            for dataset, step in own.items():
+                steps.setdefault(method, {})[dataset] = int(step)
+                before = carried.get(dataset)
+                why.setdefault(method, {})[dataset] = {
+                    "dataset": dataset,
+                    "step": int(step),
+                    "source": "picked",
+                    "reason": reason,
+                    "carried": None if before is None else before.step,
+                }
+        return steps, why

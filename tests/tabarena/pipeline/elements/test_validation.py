@@ -13,6 +13,7 @@ from tabarena.pipeline import (
     DefaultValidation,
     Fold,
     Holdout,
+    HoldoutAbove,
     InnerSplits,
     KFold,
     ModelOOF,
@@ -287,6 +288,19 @@ def test_kfold_holdout_model_oof_and_no_validation():
     check_inner_splits(ModelOOF()(iid, seed=1), iid)
 
 
+@pytest.mark.parametrize("regime", [{}, {"groups": 50}, {"time": "numeric"}])
+def test_holdout_above_validates_on_folds_up_to_its_rows_and_on_one_holdout_above(regime):
+    rule = HoldoutAbove(rows=1000, fraction=0.2, folds=5)
+    small, large = toy_train(1000, **regime), toy_train(1001, **regime)
+    assert _same(rule(small, seed=1), DefaultValidation(folds=5)(small, seed=1))
+    assert _same(rule(large, seed=1), Holdout(fraction=0.2)(large, seed=1))
+    assert rule(large, seed=1).n_folds == 1
+    check_inner_splits(rule(large, seed=1), large)
+    # the tiny rule of the default folds holds below the rows
+    tiny = rule(toy_train(300), seed=1)
+    assert (tiny.n_folds, tiny.repeats) == (5, 5)
+
+
 def test_stop_rows_come_from_the_fit_side():
     for train in (toy_train(900, problem="multiclass"), toy_train(900, groups=40), toy_train(900, time="numeric")):
         plain = DefaultValidation()(train, seed=1)
@@ -427,3 +441,32 @@ def test_a_holdout_keeps_the_rows_of_a_validated_entity_out_of_its_fit_side():
     fold = Holdout(fraction=0.2)(train, seed=1).folds[0]
     entity = train.entities.to_numpy()
     assert len(fold.validate) and not np.isin(entity[fold.fit], entity[fold.validate]).any()
+
+
+def test_a_holdout_validates_the_smallest_group_where_no_whole_group_fits_the_fraction():
+    train = toy_train(500, groups=2)
+    for seed in range(5):
+        splits = Holdout(fraction=0.2)(train, seed=seed)
+        check_inner_splits(splits, train)
+        group = train.groups.to_numpy()
+        (held,) = np.unique(group[splits.folds[0].validate])
+        assert held == pd.Series(group).value_counts().idxmin()
+        assert len(splits.folds[0].validate) > 0.2 * 500
+    with pytest.raises(NoFitRowsError, match="one group"):
+        Holdout(fraction=0.2)(toy_train(500, problem="regression", groups=1), seed=1)
+
+
+def test_a_holdout_in_time_validates_the_newest_time_value_where_it_alone_exceeds_the_fraction():
+    train = toy_train(600, time="numeric")
+    years = pd.Series(np.minimum(train.time.to_numpy() // 50, 3.0), index=train.time.index)  # 4 values, each a quarter
+    coarse = dataclasses.replace(train, time=years)
+    with pytest.raises(NoFitRowsError):
+        forward_windows(coarse, n=1, test_fraction=0.2, gap=None, keep_apart=None)
+    splits = Holdout(fraction=0.2)(coarse, seed=1)
+    check_inner_splits(splits, coarse)
+    fold = splits.folds[0]
+    assert (splits.kind, set(years.to_numpy()[fold.validate])) == ("holdout", {3.0})
+    assert set(years.to_numpy()[fold.fit]) == {0.0, 1.0, 2.0}
+    one = dataclasses.replace(train, time=pd.Series(1.0, index=train.time.index))
+    with pytest.raises(NoFitRowsError, match="newest time value"):
+        Holdout(fraction=0.2)(one, seed=1)

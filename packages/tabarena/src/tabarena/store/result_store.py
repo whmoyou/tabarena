@@ -259,13 +259,16 @@ class ResultStore:
 
         Returns:
             The columns of a records file without the record itself, and the upload id. An upload packed before
-            the file had the column ``test_labels_hash`` gets it from its records.
+            the file had the column ``test_labels_hash`` or ``fallback`` gets it from its records.
         """
         ref = self._ref(method, upload)
         frame = self._tables(ref, where.get("dataset"))
         if "test_labels_hash" not in frame:
             stated = [(json.loads(text).get("data") or {}).get("test_labels_hash") for text in frame["json"]]
             frame = frame.assign(test_labels_hash=stated)
+        if "fallback" not in frame:
+            steps = [int((json.loads(text).get("item") or {}).get("fallback", 0)) for text in frame["json"]]
+            frame = frame.assign(fallback=steps)
         for column, value in where.items():
             frame = frame[frame[column] == value]
         return frame.drop(columns="json").assign(upload=ref.upload).reset_index(drop=True)
@@ -425,6 +428,57 @@ class ResultStore:
         except FileNotFoundError:
             return None
         return pq.ParquetFile(path).read().to_pandas()
+
+    def post_hoc(
+        self, method: str, dataset: str, fit_key: str, key: str, *, upload: str | None = None
+    ) -> pd.DataFrame | None:
+        """The post-hoc file of one dataset build of an upload under the key of some elements.
+
+        The copy :meth:`keep_post_hoc` made from a read comes first, then the file the upload holds from its pack.
+
+        Args:
+            method: The method.
+            dataset: The dataset's name.
+            fit_key: The dataset build of the records.
+            key: The key of the elements (:func:`tabarena.store.post_hoc.post_key`).
+            upload: An upload id; the live upload when ``None``.
+
+        Returns:
+            The rows of the file (:data:`tabarena.store.post_hoc.COLUMNS`), or ``None`` when neither is there.
+        """
+        ref = self._ref(method, upload)
+        name = layout.post_hoc_file(key, dataset, fit_key)
+        kept = self.cache / ref.key(name)
+        if kept.is_file():
+            return pq.ParquetFile(kept).read().to_pandas()
+        if name in self.manifest(ref)["files"]:
+            return pq.ParquetFile(self.file(ref, name)).read().to_pandas()
+        return None
+
+    def keep_post_hoc(
+        self,
+        method: str,
+        dataset: str,
+        fit_key: str,
+        key: str,
+        rows: list[dict[str, Any]],
+        *,
+        upload: str | None = None,
+    ) -> Path:
+        """Keep the post-hoc file a read computed in the store's cache, where :meth:`post_hoc` finds it.
+
+        The store itself is not written: its uploads are written once. The next pack of the method writes the file
+        into its upload.
+        """
+        from tabarena.store.post_hoc import write_post_hoc
+
+        ref = self._ref(method, upload)
+        path = self.cache / ref.key(layout.post_hoc_file(key, dataset, fit_key))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+        write_post_hoc(part, rows)
+        part.replace(path)
+        return path
 
     def rows(self, record: RunRecord, side: Literal["fit", "test"]) -> pd.DataFrame:
         """The rows of one side of a record with what is known about each.
